@@ -15,7 +15,6 @@ export default function PropertyPage() {
   const [activeImg, setActiveImg] = useState(null);
   const [cWa, setCWa] = useState(0);
   const [relatedListings, setRelatedListings] = useState([]);
-  const [contactEmail, setContactEmail] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   useEffect(() => {
@@ -32,10 +31,6 @@ export default function PropertyPage() {
             // ดึงแปลงที่เกี่ยวข้อง (เอาทำเลเดียวกัน หรือประเภทเดียวกันที่สุ่มมา 3-4 แปลง)
             const { data: related } = await supabase.from('listings').select('*').neq('id', id).limit(4);
             if (related) setRelatedListings(related);
-            
-            // ดึงอีเมลรับข้อความ
-            const { data: setArr } = await supabase.from('settings').select('*').eq('key', 'contact_email').single();
-            if (setArr && setArr.value) setContactEmail(setArr.value);
 
             setLoading(false);
             return;
@@ -62,35 +57,19 @@ export default function PropertyPage() {
     e.preventDefault();
     setIsSubmitting(true);
     const formData = new FormData(e.target);
-    const newMessage = {
-      id: Date.now(),
-      date: new Date().toLocaleString('th-TH'),
-      name: formData.get('name'),
-      email: formData.get('email'),
-      phone: formData.get('phone'),
-      message: formData.get('message'),
-      subject: formData.get('_subject'),
-      link: window.location.href
+    const payload = {
+      name: String(formData.get('name') || '').trim(),
+      email: String(formData.get('email') || '').trim(),
+      phone: String(formData.get('phone') || '').trim(),
+      message: String(formData.get('message') || '').trim(),
+      subject: String(formData.get('_subject') || '').trim() || null,
+      link: typeof window !== 'undefined' ? window.location.href : null,
     };
 
     try {
-      // ดึงกล่องข้อความเดิม
-      const { data } = await supabase.from('settings').select('value').eq('key', 'inbox').single();
-      let inbox = [];
-      if (data && data.value) {
-        try { inbox = JSON.parse(data.value); } catch(err){}
-      }
-      
-      // เพิ่มข้อความใหม่ไปข้างบนสุด
-      inbox.unshift(newMessage);
-      
-      // บันทึกกลับลงไป
-      if (data) {
-        await supabase.from('settings').update({ value: JSON.stringify(inbox) }).eq('key', 'inbox');
-      } else {
-        await supabase.from('settings').insert([{ key: 'inbox', value: JSON.stringify(inbox) }]);
-      }
-      
+      const { error } = await supabase.from('contact_messages').insert([payload]);
+      if (error) throw error;
+
       alert('ส่งข้อความสำเร็จ ทีมงานได้รับข้อความของคุณแล้วและจะติดต่อกลับโดยเร็วที่สุด');
       e.target.reset();
     } catch (error) {

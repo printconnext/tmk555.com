@@ -1,14 +1,112 @@
 "use client";
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import { supabase } from '@/utils/supabase';
 
+const ALLOWED_IMAGE_MIME_TO_EXT = {
+  'image/jpeg': 'jpg',
+  'image/png': 'png',
+  'image/webp': 'webp',
+};
+
+const ALLOWED_IMAGE_EXTENSIONS = {
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  png: 'image/png',
+  webp: 'image/webp',
+};
+
+const MAX_UPLOAD_SIZE_BYTES = 5 * 1024 * 1024; // 5 MB
+const ACCEPT_IMAGE_TYPES = 'image/jpeg,image/png,image/webp';
+
+function generateSafeUuid() {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  }
+  throw new Error('เบราว์เซอร์ไม่รองรับการสร้างชื่อไฟล์แบบปลอดภัย (Web Crypto API)');
+}
+
+function validateImageFile(file) {
+  if (!file) {
+    return { valid: false, error: 'ไม่พบไฟล์ที่เลือก' };
+  }
+
+  const mimeType = (file.type || '').toLowerCase();
+  const safeExt = ALLOWED_IMAGE_MIME_TO_EXT[mimeType];
+  if (!safeExt) {
+    return {
+      valid: false,
+      error: `ไฟล์ "${file.name}" ไม่รองรับ (รองรับเฉพาะ JPG, PNG, WebP เท่านั้น)`,
+    };
+  }
+
+  const nameParts = (file.name || '').split('.');
+  const rawExt = nameParts.length > 1 ? nameParts.pop().toLowerCase() : '';
+  if (!rawExt || ALLOWED_IMAGE_EXTENSIONS[rawExt] !== mimeType) {
+    return {
+      valid: false,
+      error: `นามสกุลไฟล์ "${file.name}" ไม่ตรงกับชนิดภาพ (รองรับเฉพาะ .jpg, .jpeg, .png, .webp)`,
+    };
+  }
+
+  if (file.size <= 0) {
+    return { valid: false, error: `ไฟล์ "${file.name}" มีขนาด 0 ไบต์` };
+  }
+
+  if (file.size > MAX_UPLOAD_SIZE_BYTES) {
+    const sizeMb = (file.size / (1024 * 1024)).toFixed(2);
+    return {
+      valid: false,
+      error: `ไฟล์ "${file.name}" มีขนาด ${sizeMb} MB เกินกำหนดสูงสุด 5 MB`,
+    };
+  }
+
+  return { valid: true, ext: safeExt, mimeType };
+}
+
+async function uploadValidatedImage(file, folder = '') {
+  const check = validateImageFile(file);
+  if (!check.valid) {
+    throw new Error(check.error);
+  }
+
+  const prefix = folder ? `${folder.replace(/^\/+|\/+$/g, '')}/` : '';
+  const filePath = `${prefix}${generateSafeUuid()}.${check.ext}`;
+
+  const { error: uploadError } = await supabase.storage
+    .from('property-images')
+    .upload(filePath, file, {
+      contentType: check.mimeType,
+      upsert: false,
+    });
+
+  if (uploadError) {
+    throw new Error(`อัปโหลดรูป "${file.name}" ล้มเหลว: ${uploadError.message}`);
+  }
+
+  const { data } = supabase.storage.from('property-images').getPublicUrl(filePath);
+  return data.publicUrl;
+}
+
 export default function AdminPage() {
-  const [isAuthenticated, setIsAuthenticated] = useState(false);
+  const isConfigured = Boolean(process.env.NEXT_PUBLIC_SUPABASE_URL);
+  const [session, setSession] = useState(null);
+  const [authLoading, setAuthLoading] = useState(isConfigured);
+  const [authSubmitting, setAuthSubmitting] = useState(false);
+  const [authError, setAuthError] = useState('');
+  const [adminStatus, setAdminStatus] = useState('unknown'); // 'unknown' | 'verified' | 'not_admin' | 'rls_not_setup'
+  const [emailInput, setEmailInput] = useState('');
   const [passwordInput, setPasswordInput] = useState('');
 
   const [loading, setLoading] = useState(false);
-  const [isConfigured, setIsConfigured] = useState(false);
   const [activeTab, setActiveTab] = useState('listings');
   
   // โหมดของฟอร์ม (สร้างใหม่ หรือ แก้ไข)
@@ -48,22 +146,9 @@ export default function AdminPage() {
   
   const [savingBanner, setSavingBanner] = useState(false);
 
-  useEffect(() => {
-    if (typeof window !== 'undefined' && sessionStorage.getItem('tmk_admin_auth') === 'true') {
-      setIsAuthenticated(true);
-    }
-  }, []);
-
-  useEffect(() => {
-    if (process.env.NEXT_PUBLIC_SUPABASE_URL) {
-      setIsConfigured(true);
-      fetchListings();
-      fetchSettings();
-    }
-  }, []);
-
-  async function fetchSettings() {
+  const fetchSettings = useCallback(async () => {
     const { data } = await supabase.from('settings').select('*');
+    let legacyInbox = [];
     if (data) {
       const s = Object.fromEntries(data.map(x => [x.key, x.value]));
       if (s.hero_banner) setHeroBanner(s.hero_banner);
@@ -82,10 +167,106 @@ export default function AdminPage() {
       if (s.why_3_desc) setWhy3Desc(s.why_3_desc);
       if (s.contact_email) setContactEmail(s.contact_email);
       if (s.inbox) {
-        try { setInbox(JSON.parse(s.inbox)); } catch(e){}
+        try {
+          const parsed = JSON.parse(s.inbox);
+          if (Array.isArray(parsed)) {
+            legacyInbox = parsed.map((msg) => ({ ...msg, _source: 'legacy' }));
+          }
+        } catch (_e) {}
       }
     }
-  }
+
+    // ดึงข้อความจากตาราง contact_messages (ปลอดภัยด้วย RLS) และรวมกับข้อความเก่าถ้ามี
+    const { data: msgRows, error: msgErr } = await supabase
+      .from('contact_messages')
+      .select('*')
+      .order('created_at', { ascending: false });
+
+    if (!msgErr && Array.isArray(msgRows)) {
+      const formatted = msgRows.map((row) => ({
+        id: `cm-${row.id}`,
+        dbId: row.id,
+        name: row.name,
+        email: row.email,
+        phone: row.phone,
+        message: row.message,
+        subject: row.subject,
+        link: row.link,
+        date: row.created_at ? new Date(row.created_at).toLocaleString('th-TH') : '',
+        _source: 'contact_messages',
+      }));
+      setInbox([...formatted, ...legacyInbox]);
+    } else {
+      setInbox(legacyInbox);
+    }
+  }, []);
+
+  const fetchListings = useCallback(async () => {
+    const { data, error } = await supabase.from('listings').select('*').order('id', { ascending: false });
+    if (!error && data) {
+      setListings(data);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!isConfigured) {
+      return;
+    }
+
+    let isMounted = true;
+
+    supabase.auth.getSession().then(({ data, error }) => {
+      if (!isMounted) return;
+      if (error) {
+        setAuthError(error.message);
+      }
+      setSession(data?.session ?? null);
+      setAuthLoading(false);
+    });
+
+    const { data: authListener } = supabase.auth.onAuthStateChange((_event, nextSession) => {
+      if (!isMounted) return;
+      setSession(nextSession ?? null);
+      setAuthLoading(false);
+      if (!nextSession) {
+        setListings([]);
+        setInbox([]);
+        setAdminStatus('unknown');
+      }
+    });
+
+    return () => {
+      isMounted = false;
+      authListener?.subscription?.unsubscribe();
+    };
+  }, [isConfigured]);
+
+  useEffect(() => {
+    if (!isConfigured || !session) return;
+
+    let isMounted = true;
+
+    async function loadAdminData() {
+      const { data: isAdminResult, error: rpcError } = await supabase.rpc('is_admin');
+      if (!isMounted) return;
+
+      if (rpcError) {
+        // กรณียังไม่ได้รัน supabase-rls.sql (ยังไม่มีฟังก์ชัน is_admin)
+        setAdminStatus('rls_not_setup');
+      } else if (isAdminResult === true) {
+        setAdminStatus('verified');
+      } else {
+        setAdminStatus('not_admin');
+      }
+
+      await Promise.all([fetchListings(), fetchSettings()]);
+    }
+
+    loadAdminData();
+    return () => {
+      isMounted = false;
+    };
+  }, [isConfigured, session, fetchListings, fetchSettings]);
 
   async function handleSettingsSave(e) {
     e.preventDefault();
@@ -93,23 +274,12 @@ export default function AdminPage() {
     try {
       let imgUrl = heroBanner;
       if (bannerFile) {
-        const fileExt = bannerFile.name.split('.').pop();
-        const fileName = `banner/${Date.now()}.${fileExt}`;
-        const { error: uploadError } = await supabase.storage.from('property-images').upload(fileName, bannerFile);
-        if (uploadError) throw new Error('อัปโหลดรูปล้มเหลว: ' + uploadError.message);
-        
-        const { data } = supabase.storage.from('property-images').getPublicUrl(fileName);
-        imgUrl = data.publicUrl;
+        imgUrl = await uploadValidatedImage(bannerFile, 'banner');
       }
       
       let wImgUrl = whyImg;
       if (whyFile) {
-        const fileExt = whyFile.name.split('.').pop();
-        const fileName = `banner/${Date.now()}_why.${fileExt}`;
-        const { error: uploadError } = await supabase.storage.from('property-images').upload(fileName, whyFile);
-        if (uploadError) throw new Error('อัปโหลดรูปล้มเหลว: ' + uploadError.message);
-        const { data } = supabase.storage.from('property-images').getPublicUrl(fileName);
-        wImgUrl = data.publicUrl;
+        wImgUrl = await uploadValidatedImage(whyFile, 'banner');
       }
       
       // บันทึกลงตาราง settings
@@ -135,13 +305,7 @@ export default function AdminPage() {
         
         const { error } = await supabase.from('settings').upsert({ key: item.key, value: item.value }, { onConflict: 'key' });
         if (error) {
-          // ถ้า upsert ไม่ได้ ลองใช้วิธีอัปเดต/เพิ่มตรงๆ
-          const { data: existing } = await supabase.from('settings').select('*').eq('key', item.key);
-          if (existing && existing.length > 0) {
-            await supabase.from('settings').update({ value: item.value }).eq('key', item.key);
-          } else {
-            await supabase.from('settings').insert([{ key: item.key, value: item.value }]);
-          }
+          throw new Error(`บันทึกการตั้งค่า "${item.key}" ไม่สำเร็จ: ${error.message}`);
         }
       }
       
@@ -154,13 +318,6 @@ export default function AdminPage() {
       alert('เกิดข้อผิดพลาดในการบันทึกการตั้งค่า: ' + err.message);
     }
     setSavingBanner(false);
-  }
-
-  async function fetchListings() {
-    const { data, error } = await supabase.from('listings').select('*').order('id', { ascending: false });
-    if (!error && data) {
-      setListings(data);
-    }
   }
 
   const handleEdit = (item) => {
@@ -200,12 +357,65 @@ export default function AdminPage() {
 
   async function handleDelete(id) {
     if (confirm('คุณแน่ใจหรือไม่ว่าต้องการลบแปลงนี้? (ไม่สามารถกู้คืนได้)')) {
-      await supabase.from('listings').delete().eq('id', id);
+      const { error } = await supabase.from('listings').delete().eq('id', id);
+      if (error) {
+        alert('ลบข้อมูลไม่สำเร็จ: ' + error.message);
+        return;
+      }
       alert('ลบเรียบร้อยแล้ว');
       fetchListings();
       if (form.id === id) handleCreateNew();
     }
   }
+
+  async function handleDeleteMessage(msg) {
+    if (msg._source !== 'contact_messages' || !msg.dbId) return;
+    if (!confirm('ต้องการลบข้อความนี้ใช่หรือไม่?')) return;
+    const { error } = await supabase.from('contact_messages').delete().eq('id', msg.dbId);
+    if (error) {
+      alert('ลบข้อความไม่สำเร็จ: ' + error.message);
+      return;
+    }
+    setInbox((prev) => prev.filter((item) => item.id !== msg.id));
+  }
+
+  const handleSingleFileSelect = (file, setter, inputEl) => {
+    if (!file) {
+      setter(null);
+      return;
+    }
+    const check = validateImageFile(file);
+    if (!check.valid) {
+      alert(check.error);
+      if (inputEl) inputEl.value = '';
+      setter(null);
+      return;
+    }
+    setter(file);
+  };
+
+  const handleGalleryFileSelect = (filesList, inputEl) => {
+    const selected = Array.from(filesList || []);
+    const validFiles = [];
+    const errors = [];
+
+    for (const file of selected) {
+      const check = validateImageFile(file);
+      if (check.valid) {
+        validFiles.push(file);
+      } else {
+        errors.push(check.error);
+      }
+    }
+
+    if (errors.length > 0) {
+      alert(errors.join('\n'));
+    }
+    if (inputEl) inputEl.value = '';
+    if (validFiles.length > 0) {
+      setGalleryFiles((prev) => [...prev, ...validFiles]);
+    }
+  };
 
   async function handleSubmit(e) {
     e.preventDefault();
@@ -216,31 +426,18 @@ export default function AdminPage() {
     let galleryUrls = form.gallery || [];
     
     try {
-      // อัปโหลดรูปภาพหลัก (ถ้ามีการเลือกรูปใหม่)
+      // อัปโหลดรูปภาพหลัก (ถ้ามีการเลือกรูปใหม่) พร้อมตรวจชนิดและขนาดไฟล์
       if (imageFile) {
-        const fileExt = imageFile.name.split('.').pop();
-        const fileName = `${Date.now()}-${Math.random().toString(36).substring(7)}.${fileExt}`;
-        const { error: uploadError } = await supabase.storage.from('property-images').upload(fileName, imageFile);
-        if (uploadError) throw new Error('อัปโหลดรูปล้มเหลว: ' + uploadError.message);
-        
-        const { data } = supabase.storage.from('property-images').getPublicUrl(fileName);
-        imgUrl = data.publicUrl;
+        imgUrl = await uploadValidatedImage(imageFile);
       }
 
       // อัปโหลดรูปภาพประกอบ (Gallery) ถ้ามีการเลือกรูปใหม่
       if (galleryFiles && galleryFiles.length > 0) {
-        let newGalleryUrls = [];
+        const newGalleryUrls = [];
         const maxFiles = Math.min(galleryFiles.length, 10);
         for (let i = 0; i < maxFiles; i++) {
-          const file = galleryFiles[i];
-          const fileExt = file.name.split('.').pop();
-          const fileName = `gallery/${Date.now()}-${Math.random().toString(36).substring(7)}.${fileExt}`;
-          
-          const { error: uploadError } = await supabase.storage.from('property-images').upload(fileName, file);
-          if (!uploadError) {
-            const { data } = supabase.storage.from('property-images').getPublicUrl(fileName);
-            newGalleryUrls.push(data.publicUrl);
-          }
+          const publicUrl = await uploadValidatedImage(galleryFiles[i], 'gallery');
+          newGalleryUrls.push(publicUrl);
         }
         // นำรูปเก่าที่เหลืออยู่ มารวมกับรูปใหม่ที่เพิ่งอัปโหลด
         galleryUrls = [...(form.gallery || []), ...newGalleryUrls];
@@ -354,33 +551,95 @@ export default function AdminPage() {
     { id: 'industry', label: 'ที่ดินเพื่ออุตสาหกรรม' }
   ];
 
-  const handleLogin = (e) => {
+  const handleLogin = async (e) => {
     e.preventDefault();
-    if (passwordInput === '0804018888') {
-      setIsAuthenticated(true);
-      if (typeof window !== 'undefined') {
-        sessionStorage.setItem('tmk_admin_auth', 'true');
+    setAuthError('');
+
+    if (!isConfigured) {
+      setAuthError('ยังไม่ได้ตั้งค่า NEXT_PUBLIC_SUPABASE_URL และ NEXT_PUBLIC_SUPABASE_ANON_KEY');
+      return;
+    }
+
+    const email = emailInput.trim();
+    if (!email || !passwordInput) {
+      setAuthError('กรุณากรอกอีเมลและรหัสผ่าน');
+      return;
+    }
+
+    setAuthSubmitting(true);
+    try {
+      const { error } = await supabase.auth.signInWithPassword({
+        email,
+        password: passwordInput,
+      });
+      if (error) {
+        setAuthError('อีเมลหรือรหัสผ่านไม่ถูกต้อง: ' + error.message);
+      } else {
+        setPasswordInput('');
       }
-    } else {
-      alert('รหัสผ่านไม่ถูกต้อง');
+    } catch (err) {
+      setAuthError('ไม่สามารถเชื่อมต่อระบบยืนยันตัวตนได้: ' + err.message);
+    } finally {
+      setAuthSubmitting(false);
     }
   };
 
-  if (!isAuthenticated) {
+  const handleSignOut = async () => {
+    await supabase.auth.signOut();
+    setSession(null);
+    setPasswordInput('');
+  };
+
+  if (authLoading) {
     return (
-      <div style={{ display: 'grid', placeItems: 'center', minHeight: '100vh', background: '#f5f7fa', fontFamily: 'sans-serif' }}>
-        <form onSubmit={handleLogin} style={{ background: 'white', padding: '40px', borderRadius: '8px', boxShadow: '0 4px 20px rgba(0,0,0,0.05)', textAlign: 'center', minWidth: '320px' }}>
-          <h2 style={{ margin: '0 0 24px 0', fontSize: '1.5rem', color: '#111827' }}>🔒 เข้าสู่ระบบ Admin</h2>
-          <input 
-            type="password" 
-            value={passwordInput} 
-            onChange={(e) => setPasswordInput(e.target.value)} 
-            placeholder="รหัสผ่าน..."
-            style={{ width: '100%', padding: '12px 16px', marginBottom: '20px', border: '1px solid #d1d5db', borderRadius: '6px', fontSize: '16px', boxSizing: 'border-box' }}
+      <div style={{ display: 'grid', placeItems: 'center', minHeight: '100vh', background: '#f5f7fa', fontFamily: 'sans-serif', color: '#4b5563' }}>
+        กำลังตรวจสอบสิทธิ์การเข้าใช้งาน...
+      </div>
+    );
+  }
+
+  if (!session) {
+    return (
+      <div style={{ display: 'grid', placeItems: 'center', minHeight: '100vh', background: '#f5f7fa', fontFamily: 'sans-serif', padding: '16px' }}>
+        <form onSubmit={handleLogin} style={{ background: 'white', padding: '40px', borderRadius: '8px', boxShadow: '0 4px 20px rgba(0,0,0,0.05)', width: '100%', maxWidth: '380px', boxSizing: 'border-box' }}>
+          <h2 style={{ margin: '0 0 8px 0', fontSize: '1.5rem', color: '#111827', textAlign: 'center' }}>🔒 เข้าสู่ระบบ Admin</h2>
+          <p style={{ margin: '0 0 24px 0', fontSize: '0.88rem', color: '#6b7280', textAlign: 'center' }}>ยืนยันตัวตนด้วยบัญชี Supabase Auth</p>
+
+          <label style={{ display: 'block', fontSize: '14px', fontWeight: 'bold', color: '#374151', marginBottom: '6px' }}>อีเมลผู้ดูแลระบบ</label>
+          <input
+            type="email"
+            value={emailInput}
+            onChange={(e) => setEmailInput(e.target.value)}
+            placeholder="admin@tmk555.com"
+            autoComplete="email"
+            required
             autoFocus
+            style={{ width: '100%', padding: '12px 16px', marginBottom: '16px', border: '1px solid #d1d5db', borderRadius: '6px', fontSize: '16px', boxSizing: 'border-box' }}
           />
-          <button type="submit" style={{ width: '100%', padding: '12px', fontSize: '16px', background: '#10b981', color: 'white', border: 'none', borderRadius: '6px', cursor: 'pointer', fontWeight: 'bold' }}>
-            เข้าสู่ระบบ
+
+          <label style={{ display: 'block', fontSize: '14px', fontWeight: 'bold', color: '#374151', marginBottom: '6px' }}>รหัสผ่าน</label>
+          <input
+            type="password"
+            value={passwordInput}
+            onChange={(e) => setPasswordInput(e.target.value)}
+            placeholder="รหัสผ่าน..."
+            autoComplete="current-password"
+            required
+            style={{ width: '100%', padding: '12px 16px', marginBottom: '16px', border: '1px solid #d1d5db', borderRadius: '6px', fontSize: '16px', boxSizing: 'border-box' }}
+          />
+
+          {authError && (
+            <div style={{ background: '#fef2f2', color: '#b91c1c', border: '1px solid #fecaca', borderRadius: '6px', padding: '10px 12px', fontSize: '13px', marginBottom: '16px' }}>
+              {authError}
+            </div>
+          )}
+
+          <button
+            type="submit"
+            disabled={authSubmitting}
+            style={{ width: '100%', padding: '12px', fontSize: '16px', background: '#10b981', color: 'white', border: 'none', borderRadius: '6px', cursor: authSubmitting ? 'not-allowed' : 'pointer', fontWeight: 'bold', opacity: authSubmitting ? 0.7 : 1 }}
+          >
+            {authSubmitting ? 'กำลังเข้าสู่ระบบ...' : 'เข้าสู่ระบบ'}
           </button>
         </form>
       </div>
@@ -405,17 +664,42 @@ export default function AdminPage() {
         .admin-tab-inactive:hover { background: #f9fafb; }
       `}</style>
       
-      <div style={{ maxWidth: '1200px', margin: '0 auto 24px', display: 'flex', gap: '12px' }}>
-        <button onClick={() => setActiveTab('listings')} className={`admin-tab-btn ${activeTab === 'listings' ? 'admin-tab-active' : 'admin-tab-inactive'}`}>
-          📋 จัดการแปลงที่ดิน
-        </button>
-        <button onClick={() => setActiveTab('inbox')} className={`admin-tab-btn ${activeTab === 'inbox' ? 'admin-tab-active' : 'admin-tab-inactive'}`}>
-          📩 กล่องข้อความ{inbox && inbox.length > 0 ? ` (${inbox.length})` : ''}
-        </button>
-        <button onClick={() => setActiveTab('settings')} className={`admin-tab-btn ${activeTab === 'settings' ? 'admin-tab-active' : 'admin-tab-inactive'}`}>
-          ⚙️ ตั้งค่าหน้าเว็บ
-        </button>
+      <div style={{ maxWidth: '1200px', margin: '0 auto 24px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px' }}>
+        <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap' }}>
+          <button onClick={() => setActiveTab('listings')} className={`admin-tab-btn ${activeTab === 'listings' ? 'admin-tab-active' : 'admin-tab-inactive'}`}>
+            📋 จัดการแปลงที่ดิน
+          </button>
+          <button onClick={() => setActiveTab('inbox')} className={`admin-tab-btn ${activeTab === 'inbox' ? 'admin-tab-active' : 'admin-tab-inactive'}`}>
+            📩 กล่องข้อความ{inbox && inbox.length > 0 ? ` (${inbox.length})` : ''}
+          </button>
+          <button onClick={() => setActiveTab('settings')} className={`admin-tab-btn ${activeTab === 'settings' ? 'admin-tab-active' : 'admin-tab-inactive'}`}>
+            ⚙️ ตั้งค่าหน้าเว็บ
+          </button>
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: '12px', background: 'white', padding: '8px 14px', borderRadius: '8px', border: '1px solid #e5e7eb' }}>
+          <span style={{ fontSize: '13px', color: '#4b5563' }}>👤 {session.user?.email}</span>
+          <button
+            type="button"
+            onClick={handleSignOut}
+            style={{ padding: '6px 12px', background: '#fee2e2', color: '#b91c1c', border: '1px solid #fecaca', borderRadius: '6px', cursor: 'pointer', fontSize: '13px', fontWeight: 'bold' }}
+          >
+            ออกจากระบบ
+          </button>
+        </div>
       </div>
+
+      {adminStatus === 'not_admin' && (
+        <div style={{ maxWidth: '1200px', margin: '0 auto 20px', background: '#fef2f2', border: '1px solid #fecaca', color: '#991b1b', padding: '14px 16px', borderRadius: '8px', fontSize: '14px' }}>
+          <b>⚠️ บัญชีนี้ยังไม่ได้รับสิทธิ์ Admin ในตาราง <code>public.admin_users</code></b> — คุณจะยังไม่สามารถบันทึก แก้ไข ลบข้อมูล หรืออัปโหลดรูปได้ กรุณาเพิ่มอีเมล <code>{session.user?.email}</code> ลงใน <code>public.admin_users</code> ผ่าน Supabase SQL Editor (ดูคำสั่งในไฟล์ <code>supabase-rls.sql</code>)
+        </div>
+      )}
+
+      {adminStatus === 'rls_not_setup' && (
+        <div style={{ maxWidth: '1200px', margin: '0 auto 20px', background: '#fffbeb', border: '1px solid #fde68a', color: '#92400e', padding: '14px 16px', borderRadius: '8px', fontSize: '14px' }}>
+          <b>ℹ️ แจ้งเตือนความปลอดภัย:</b> ยังไม่พบฟังก์ชัน <code>public.is_admin()</code> บน Supabase กรุณารันไฟล์ <code>supabase-rls.sql</code> ใน Supabase SQL Editor เพื่อเปิดใช้งาน RLS Policies ให้ครบถ้วนก่อนนำขึ้น Production
+        </div>
+      )}
 
       {!isConfigured && (
         <div style={{ maxWidth: '1200px', margin: '0 auto 24px' }} className="bg-amber-50 border-l-4 border-amber-500 p-4">
@@ -461,8 +745,8 @@ export default function AdminPage() {
                 {heroBanner && <img src={heroBanner} style={{ width: '120px', height: '60px', objectFit: 'cover', borderRadius: '4px', border: '1px solid #ccc' }} />}
               </div>
               <div style={{ flex: 1, minWidth: '200px' }}>
-                <input type="file" accept="image/*" onChange={(e) => setBannerFile(e.target.files[0])} className="admin-input" />
-                <p style={{ margin: '4px 0 0 0', fontSize: '12px', color: '#666' }}>แนะนำรูปแนวนอน ขนาดประมาณ 1920x1080px (เลือกไฟล์ใหม่หากต้องการเปลี่ยน)</p>
+                <input type="file" accept={ACCEPT_IMAGE_TYPES} onChange={(e) => handleSingleFileSelect(e.target.files?.[0], setBannerFile, e.target)} className="admin-input" />
+                <p style={{ margin: '4px 0 0 0', fontSize: '12px', color: '#666' }}>รองรับ JPG, PNG, WebP ขนาดไม่เกิน 5 MB แนะนำแนวนอน 1920x1080px</p>
               </div>
             </div>
             
@@ -509,8 +793,8 @@ export default function AdminPage() {
                     {whyImg && <img src={whyImg} style={{ width: '80px', height: '60px', objectFit: 'cover', borderRadius: '4px', border: '1px solid #ccc' }} />}
                   </div>
                   <div style={{ flex: 1 }}>
-                    <input type="file" accept="image/*" onChange={(e) => setWhyFile(e.target.files[0])} className="admin-input" />
-                    <p style={{ margin: '4px 0 0 0', fontSize: '12px', color: '#666' }}>รูปแนวตั้ง</p>
+                    <input type="file" accept={ACCEPT_IMAGE_TYPES} onChange={(e) => handleSingleFileSelect(e.target.files?.[0], setWhyFile, e.target)} className="admin-input" />
+                    <p style={{ margin: '4px 0 0 0', fontSize: '12px', color: '#666' }}>รูปแนวตั้ง (JPG, PNG, WebP ไม่เกิน 5 MB)</p>
                   </div>
                 </div>
               </div>
@@ -521,7 +805,7 @@ export default function AdminPage() {
             <h2 style={{ fontSize: '1.2rem', margin: '0 0 16px 0', borderBottom: '1px solid #eee', paddingBottom: '8px' }}>✉️ ตั้งค่าการรับข้อความติดต่อ</h2>
             <div style={{ display: 'flex', gap: '16px', alignItems: 'flex-start', flexWrap: 'wrap' }}>
               <div style={{ flex: 1, minWidth: '250px' }}>
-                <p style={{ margin: '4px 0 0 0', fontSize: '14px', color: '#666' }}>ระบบข้อความได้ถูกอัปเกรดแล้ว! ตอนนี้ข้อความจากลูกค้าจะถูกบันทึกและแสดงในแท็บ <b>"📩 กล่องข้อความ"</b> ด้านบนโดยตรง ไม่ต้องใช้อีเมลหรือยืนยัน FormSubmit อีกต่อไป</p>
+                <p style={{ margin: '4px 0 0 0', fontSize: '14px', color: '#666' }}>ระบบข้อความได้ถูกอัปเกรดแล้ว! ตอนนี้ข้อความจากลูกค้าจะถูกบันทึกและแสดงในแท็บ <b>&ldquo;📩 กล่องข้อความ&rdquo;</b> ด้านบนโดยตรง ไม่ต้องใช้อีเมลหรือยืนยัน FormSubmit อีกต่อไป</p>
               </div>
             </div>
           </div>
@@ -698,8 +982,9 @@ export default function AdminPage() {
               
               <label style={{ cursor: 'pointer', display: 'inline-block', background: '#f3f4f6', border: '1px solid #d1d5db', padding: '10px 20px', borderRadius: '6px', fontSize: '15px' }}>
                 {imageFile || form.img ? 'เปลี่ยนรูปภาพหลัก' : 'เลือกรูปภาพหลัก'}
-                <input type="file" accept="image/*" required={mode === 'create' && !imageFile} onChange={(e) => setImageFile(e.target.files[0])} style={{ display: 'none' }} />
+                <input type="file" accept={ACCEPT_IMAGE_TYPES} required={mode === 'create' && !imageFile} onChange={(e) => handleSingleFileSelect(e.target.files?.[0], setImageFile, e.target)} style={{ display: 'none' }} />
               </label>
+              <p style={{ margin: '8px 0 0 0', fontSize: '12px', color: '#666' }}>รองรับเฉพาะไฟล์ JPG, PNG, WebP ขนาดไม่เกิน 5 MB</p>
             </div>
 
             <div style={{ border: '2px dashed #ccc', padding: '16px', borderRadius: '8px', textAlign: 'center', gridColumn: '1 / -1' }}>
@@ -726,9 +1011,9 @@ export default function AdminPage() {
 
               <label style={{ cursor: 'pointer', display: 'inline-block', background: '#f3f4f6', border: '1px solid #d1d5db', padding: '8px 16px', borderRadius: '6px', fontSize: '14px' }}>
                 + เลือกรูปเพิ่ม
-                <input type="file" accept="image/*" multiple onChange={(e) => setGalleryFiles(prev => [...prev, ...Array.from(e.target.files)])} style={{ display: 'none' }} />
+                <input type="file" accept={ACCEPT_IMAGE_TYPES} multiple onChange={(e) => handleGalleryFileSelect(e.target.files, e.target)} style={{ display: 'none' }} />
               </label>
-              <p style={{ margin: '8px 0 0 0', fontSize: '12px', color: '#666' }}>กด + เลือกรูปเพิ่ม เพื่อเลือกทีละหลายรูปได้</p>
+              <p style={{ margin: '8px 0 0 0', fontSize: '12px', color: '#666' }}>รองรับเฉพาะ JPG, PNG, WebP ขนาดไม่เกิน 5 MB ต่อรูป (สูงสุด 10 รูปต่อครั้ง)</p>
             </div>
           </div>
 
@@ -774,9 +1059,20 @@ export default function AdminPage() {
               <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
                 {inbox.map(msg => (
                   <div key={msg.id} style={{ border: '1px solid #e5e7eb', borderRadius: '8px', padding: '20px', background: '#fafafa', position: 'relative' }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '12px', borderBottom: '1px solid #eee', paddingBottom: '12px' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px', borderBottom: '1px solid #eee', paddingBottom: '12px', gap: '12px' }}>
                       <strong style={{ fontSize: '1.1rem', color: '#111827' }}>{msg.name}</strong>
-                      <span style={{ fontSize: '0.85rem', color: '#6b7280' }}>{msg.date}</span>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                        <span style={{ fontSize: '0.85rem', color: '#6b7280' }}>{msg.date}</span>
+                        {msg._source === 'contact_messages' && (
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteMessage(msg)}
+                            style={{ padding: '4px 8px', background: '#fee2e2', color: '#dc2626', border: '1px solid #fecaca', borderRadius: '4px', cursor: 'pointer', fontSize: '12px' }}
+                          >
+                            ลบ
+                          </button>
+                        )}
+                      </div>
                     </div>
                     <div style={{ display: 'flex', gap: '24px', marginBottom: '12px', fontSize: '14px' }}>
                       <p style={{ margin: 0, color: '#4b5563' }}>📞 <a href={`tel:${msg.phone}`} style={{ color: '#2563eb', textDecoration: 'none' }}>{msg.phone}</a></p>

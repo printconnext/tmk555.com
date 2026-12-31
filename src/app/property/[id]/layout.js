@@ -2,7 +2,7 @@ import { supabase } from "@/utils/supabase";
 import { LISTINGS } from "@/utils/helpers";
 
 export async function generateMetadata({ params }) {
-  const id = params.id;
+  const { id } = await params;
   let property = null;
 
   if (process.env.NEXT_PUBLIC_SUPABASE_URL) {

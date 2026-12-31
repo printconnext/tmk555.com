@@ -39,3 +39,18 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# local tools & non-production files
+.claude/
+*.zip
+*_bak.html
+out.html
+check_db.js
+test_settings.mjs
+
+# raw media / local asset archives (not deployed)
+/product/
+/soap/
+/toothpaste/
+/วัดนายโรง/
+
